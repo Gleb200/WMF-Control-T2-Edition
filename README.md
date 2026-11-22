@@ -126,6 +126,19 @@ cargo build --release
 
 ---
 
+## Support the Project
+
+If you find WMF Control useful and would like to support independent open-source development and optimization for Intel & Apple T2 Macs on Windows:
+
+* **Boosty (Bank Cards / International):**  
+  [https://boosty.to/gringleb/donate](https://boosty.to/gringleb/donate)
+* **NOWPayments (Crypto — USDT, TON, BTC, and 100+ coins):**  
+  [https://nowpayments.io/donation/glebgrin](https://nowpayments.io/donation/glebgrin)
+
+<a href="https://nowpayments.io/donation?api_key=88010831-497e-4981-af20-69e6dc850a90" target="_blank" rel="noreferrer noopener"><img src="https://nowpayments.io/images/embeds/donation-button-black.svg" alt="Crypto donation button by NOWPayments"></a>
+
+---
+
 ## Acknowledgments & License
 
 * **melinoe-ux** for the original [bootcamp-mac-fan-control-windows](https://github.com/melinoe-ux/bootcamp-mac-fan-control-windows) project.

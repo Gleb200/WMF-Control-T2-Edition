@@ -628,6 +628,39 @@ impl eframe::App for App {
                         ui.hyperlink_to("Source code on GitHub", crate::REPO_URL);
                         ui.label(RichText::new("MIT License").weak());
                     });
+                    ui.menu_button("Donate", |ui| {
+                        ui.set_min_width(290.0);
+                        ui.label(RichText::new("Support Developer").strong().size(15.0));
+                        ui.label("If you find WMF Control helpful, consider supporting its open-source development:");
+                        ui.separator();
+
+                        ui.horizontal(|ui| {
+                            let boosty_btn = egui::Button::new(RichText::new("Boosty (Card / Global)").strong())
+                                .min_size(egui::vec2(210.0, 24.0));
+                            if ui.add(boosty_btn).on_hover_text("Open Boosty page in default browser").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab("https://boosty.to/gringleb/donate"));
+                            }
+                            if ui.button("Copy").on_hover_text("Copy Boosty link to clipboard").clicked() {
+                                ui.ctx().copy_text("https://boosty.to/gringleb/donate".to_string());
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        ui.horizontal(|ui| {
+                            let crypto_btn = egui::Button::new(RichText::new("NOWPayments (Crypto: USDT / TON / BTC)").strong())
+                                .min_size(egui::vec2(210.0, 24.0));
+                            if ui.add(crypto_btn).on_hover_text("Open NOWPayments crypto donation page in default browser").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab("https://nowpayments.io/donation/glebgrin"));
+                            }
+                            if ui.button("Copy").on_hover_text("Copy crypto donation link to clipboard").clicked() {
+                                ui.ctx().copy_text("https://nowpayments.io/donation/glebgrin".to_string());
+                            }
+                        });
+
+                        ui.separator();
+                        ui.label(RichText::new("Thank you for supporting independent open-source software!").weak().small());
+                    }).response.on_hover_text("Support independent open-source development (Boosty or Crypto)");
                     ui.menu_button("Preferences", |ui| {
                         let mut changed = ui.checkbox(&mut self.fahrenheit, "Show °F").changed();
                         changed |= ui.checkbox(&mut self.show_all, "Show all sensors").changed();
