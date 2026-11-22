@@ -28,6 +28,7 @@ pub struct FanState {
     pub requested: Option<f64>,
     pub mode: FanMode,
     pub method: &'static str,
+    pub predictive_boost: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,7 @@ pub struct Snapshot {
     pub poll: Duration,
     pub full_blast: bool,
     pub profile: Profile,
+    pub predictive: crate::predictive::PredictiveState,
 }
 
 pub enum Command {
@@ -57,6 +59,7 @@ pub enum Command {
     /// Run every fan at maximum RPM (overrides the per-fan modes while on).
     FullBlast(bool),
     SetProfile(Profile),
+    SetPredictiveMode(crate::config::PredictiveMode),
     Reinit,
     SetPoll(u64),
     SetPrefs { fahrenheit: bool, show_all: bool, tray: bool },
@@ -145,6 +148,8 @@ struct Ctx {
     smoothed_targets: HashMap<u8, f64>,
     peak_temps: HashMap<u8, f64>,
     last_tick: Instant,
+    predictive_engine: crate::predictive::PredictiveThermalEngine,
+    predictive_state: crate::predictive::PredictiveState,
 }
 
 const OVERHEAT_ON: f64 = 90.0;
@@ -159,6 +164,10 @@ fn run(
     no_mmio: bool,
 ) {
     let cfg = Config::load();
+    let predictive_engine = crate::predictive::PredictiveThermalEngine::new(
+        cfg.predictive_mode,
+        cfg.predictive_thermal_gain,
+    );
     let mut cx = Ctx {
         smc,
         cfg,
@@ -173,6 +182,8 @@ fn run(
         smoothed_targets: HashMap::new(),
         peak_temps: HashMap::new(),
         last_tick: Instant::now(),
+        predictive_engine,
+        predictive_state: crate::predictive::PredictiveState::default(),
     };
     cx.discover();
     let key_total = cx.smc.key_count().unwrap_or(0);
@@ -225,6 +236,12 @@ fn run(
                 Ok(Command::SetProfile(p)) => {
                     cx.cfg.profile = p;
                     cx.full_blast = p == Profile::FullBlast;
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SetPredictiveMode(m)) => {
+                    cx.predictive_engine.set_mode(m);
+                    cx.cfg.predictive_mode = m;
                     cx.cfg.save();
                     break;
                 }
@@ -401,6 +418,13 @@ impl Ctx {
             // Overheat protection sensors
             needed_keys.push(key("TG0P"));
             needed_keys.push(key("TG0D"));
+            // Power telemetry for predictive cooling
+            needed_keys.push(key("PCPT"));
+            needed_keys.push(key("PCTR"));
+            needed_keys.push(key("PCPC"));
+            needed_keys.push(key("PC0R"));
+            needed_keys.push(key("PG0R"));
+            needed_keys.push(key("PSTR"));
             // Active fan curve sensor(s)
             for fi in 0..self.fans.len() {
                 let mode = self.cfg.fans.get(&self.fans[fi].index).cloned().unwrap_or_default();
@@ -424,6 +448,24 @@ impl Ctx {
                 sensors.push(Sensor { key: key_str(k), name: name.clone(), kind: *kind, value: v });
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 2. Predictive Thermal Engine update:
+        // Read CPU Package / System power from SMC (fallback to load-based estimate)
+        let cpu_pwr = self.read_f64_cached(&key("PCPT"))
+            .or_else(|| self.read_f64_cached(&key("PCTR")))
+            .or_else(|| self.read_f64_cached(&key("PCPC")))
+            .or_else(|| self.read_f64_cached(&key("PC0R")))
+            .or_else(|| self.read_f64_cached(&key("PSTR")));
+        let gpu_pwr = self.read_f64_cached(&key("PG0R"))
+            .or_else(|| self.read_f64_cached(&key("PGTR")))
+            .unwrap_or(0.0);
+        let total_pwr = cpu_pwr.map(|p| p + gpu_pwr);
+
+        self.predictive_state = self.predictive_engine.update(cpu_temp, total_pwr);
+        if self.predictive_engine.check_and_clear_save_request() {
+            self.cfg.predictive_thermal_gain = Some(self.predictive_engine.current_gain());
+            self.cfg.save();
         }
 
         // Overheat guard (hysteresis 90 °C on / 85 °C off)
@@ -465,6 +507,15 @@ impl Ctx {
             let min = self.read_f64_cached(&fkey(idx, "Mn")).unwrap_or(default_min);
             std::thread::sleep(Duration::from_millis(2));
 
+            let predictive_boost = if self.predictive_engine.is_enabled()
+                && self.predictive_state.boost_c > 0.5
+                && matches!(mode, FanMode::Sensor { .. })
+            {
+                Some(self.predictive_state.boost_c)
+            } else {
+                None
+            };
+
             fans.push(FanState {
                 index: idx,
                 actual,
@@ -477,6 +528,7 @@ impl Ctx {
                     Method::ForcedMd => "forced (FnMd)",
                     Method::ForcedFs => "forced (FS!)",
                 },
+                predictive_boost,
             });
         }
 
@@ -499,6 +551,7 @@ impl Ctx {
             poll: Duration::from_millis(poll_ms),
             full_blast: is_blast,
             profile: active_profile,
+            predictive: self.predictive_state.clone(),
             ..Default::default()
         }
     }
@@ -520,14 +573,24 @@ impl Ctx {
                 let Some(t) = sensors.iter().find(|s| &s.key == key).map(|s| s.value) else {
                     return Some(max);
                 };
+
+                // Adaptive Predictive Cooling: feedforward ahead of silicon temperature rise
+                let effective_input_t = if self.predictive_engine.is_enabled()
+                    && (key.starts_with("TC") || key.starts_with("TG"))
+                {
+                    t.max(self.predictive_state.predicted_temp)
+                } else {
+                    t
+                };
+
                 // Hysteresis: only lower the tracked temperature after a 2.5 °C cooldown
-                let peak = self.peak_temps.entry(idx).or_insert(t);
-                if t > *peak {
-                    *peak = t;
-                } else if t < *peak - 2.5 {
-                    *peak = t + 2.5;
+                let peak = self.peak_temps.entry(idx).or_insert(effective_input_t);
+                if effective_input_t > *peak {
+                    *peak = effective_input_t;
+                } else if effective_input_t < *peak - 2.5 {
+                    *peak = effective_input_t + 2.5;
                 }
-                let effective_t = (*peak).max(t);
+                let effective_t = (*peak).max(effective_input_t);
                 let span = (high - low).max(1.0);
                 let r = ((effective_t - low) / span).clamp(0.0, 1.0);
                 let raw_target = default_min + (max - default_min) * r;

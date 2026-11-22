@@ -1,6 +1,6 @@
 # WMF Control: Windows Mac Fan Control (Apple T2 Edition)
 
-[![Release](https://img.shields.io/badge/release-v1.1.0-blue.svg)](https://github.com/Gleb200/WMF-Control-T2-Edition/releases)
+[![Release](https://img.shields.io/badge/release-v1.2.0-blue.svg)](https://github.com/Gleb200/WMF-Control-T2-Edition/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform: Windows 10 / 11 (x64)](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-informational.svg)]()
 
@@ -9,6 +9,20 @@
 This fork is specifically enhanced and optimized for **Apple T2 chip models** (MacBook Pro 16" 2019, MacBook Pro 13"/15" 2018–2020, MacBook Air 2018–2020, iMac Pro, Mac mini 2018), while remaining fully compatible with older Intel Macs.
 
 > **Original Author:** [melinoe-ux](https://github.com/melinoe-ux/bootcamp-mac-fan-control-windows) · **Fork & T2 Optimizations:** [Gleb200](https://github.com/Gleb200) · **License:** MIT
+
+---
+
+## What's New in v1.2.0 (Adaptive Predictive Cooling)
+
+* **⚡ Adaptive Predictive Cooling (Feedforward Thermal Control):**
+  Instead of waiting for the physical silicon to overheat and throttle, the app anticipates thermal surges before heat saturates the copper heatsink.
+  * **Multivariate Telemetry:** Continuously samples instantaneous CPU Package Power (Watts via SMC `PCPT`/`PCTR`/`PCPC`), real-time CPU load (% via microsecond `GetSystemTimes` with <0.01% overhead), and silicon heating rate ($dT/dt$).
+  * **Virtual Predicted Temperature:** Feeds `Math.max(RealTemp, PredictedTemp)` to the fan curve engine:
+    $$\text{PredictedTemp} = \text{RealTemp} + \text{ThermalGain} \cdot P_{\text{excess}} + \text{DerivativeGain} \cdot \max(0, dT/dt)$$
+  * **Spike Immunity (Attack Delay ~1.5–2.0s):** Ignores transient 1-second micro-spikes (like opening browser tabs or files) so fans don't unnecessarily rev up.
+  * **Smooth Release & Hold (4–6s):** When heavy load drops, holds fan speed to purge latent heat from heatsink fin stacks before gently decaying back to silent idle.
+  * **Online Self-Calibration:** Automatically calibrates the thermal gain coefficient ($\text{ThermalGain}$) in the background to match your specific MacBook's thermal paste condition and heatsink airflow.
+  * **Sensitivity Modes:** `Off`, `Silent` (max +10 °C boost), `Balanced` (max +14 °C boost, default), and `Aggressive` (instant response for 3D/gaming, max +18 °C boost).
 
 ---
 

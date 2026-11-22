@@ -19,6 +19,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod config;
 mod control;
 mod io;
+mod predictive;
 mod sensors;
 mod shmem;
 mod sim;

@@ -212,6 +212,9 @@ impl App {
             if let Some(cpu) = cpu_txt {
                 tip += &format!("\nCPU: {cpu}");
             }
+            if snap.predictive.is_active {
+                tip += &format!(" [⚡ Boost +{:.0}°C]", snap.predictive.boost_c);
+            }
             for f in &snap.fans {
                 tip += &format!("\nFan {}: {:.0} RPM", f.index + 1, f.actual);
             }
@@ -278,6 +281,64 @@ impl App {
     fn fans_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.heading("Fans");
         ui.add_space(4.0);
+
+        // Predictive Cooling (AI Thermal Boost) panel
+        egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⚡ Predictive Cooling").strong().size(15.0))
+                    .on_hover_text("Adaptive Feedforward Thermal Control:\nRamps up fan speeds ahead of time during CPU/GPU power or load surges, preventing thermal throttling before silicon temperatures jump.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    use crate::config::PredictiveMode;
+                    let cur_mode = snap.predictive.mode;
+                    let mut selected = cur_mode;
+                    let label = match cur_mode {
+                        PredictiveMode::Off => "Off",
+                        PredictiveMode::Silent => "Silent",
+                        PredictiveMode::Balanced => "Balanced",
+                        PredictiveMode::Aggressive => "Aggressive",
+                    };
+                    egui::ComboBox::from_id_salt("predictive_mode_combo")
+                        .selected_text(label)
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut selected, PredictiveMode::Off, "Off (pure real temp)");
+                            ui.selectable_value(&mut selected, PredictiveMode::Silent, "Silent (light feedforward, +10° max)");
+                            ui.selectable_value(&mut selected, PredictiveMode::Balanced, "Balanced (recommended, +14° max)");
+                            ui.selectable_value(&mut selected, PredictiveMode::Aggressive, "Aggressive (gaming/render, +18° max)");
+                        });
+                    if selected != cur_mode {
+                        let _ = self.worker.tx.send(Command::SetPredictiveMode(selected));
+                    }
+                });
+            });
+
+            if snap.predictive.mode != crate::config::PredictiveMode::Off {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let real_fmt = self.fmt_temp(snap.predictive.raw_temp);
+                    let pred_fmt = self.fmt_temp(snap.predictive.predicted_temp);
+                    ui.label(RichText::new(format!("Real: {real_fmt}")).size(13.0));
+                    if snap.predictive.boost_c > 0.5 {
+                        ui.label(RichText::new(format!("➔ Predicted: {pred_fmt}")).strong().size(13.0).color(Color32::from_rgb(0, 210, 255)));
+                        let badge_txt = format!("⚡ +{:.1}°C Boost", snap.predictive.boost_c);
+                        ui.label(RichText::new(badge_txt).small().strong().color(Color32::from_rgb(255, 180, 50)));
+                    } else {
+                        ui.label(RichText::new("· Standing by").weak().small());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let pwr_str = format!("{:.1} W", snap.predictive.cpu_power_w);
+                    let load_str = format!("{:.0}%", snap.predictive.cpu_load_pct);
+                    let gain_str = format!("{:.2} °C/W", snap.predictive.adapted_gain);
+                    ui.label(RichText::new(format!("Power: {pwr_str}  ·  CPU: {load_str}  ·  Calibrated: {gain_str}")).weak().small());
+                });
+            } else {
+                ui.label(RichText::new("Feedforward thermal anticipation is disabled.").weak().small());
+            }
+        });
+        ui.add_space(8.0);
+
         if snap.fans.is_empty() {
             ui.label("No fans found.");
         }
@@ -313,7 +374,12 @@ impl App {
                     };
                     ui.label(RichText::new(txt).color(col));
                     if let Some(r) = f.requested {
-                        ui.label(RichText::new(format!("(target {r:.0} via {})", f.method)).weak());
+                        let boost_txt = if let Some(b) = f.predictive_boost {
+                            format!(" · ⚡ Boost +{b:.1}°C")
+                        } else {
+                            String::new()
+                        };
+                        ui.label(RichText::new(format!("(target {r:.0} via {}{boost_txt})", f.method)).weak());
                     }
                 });
             });
@@ -534,6 +600,21 @@ impl eframe::App for App {
                         if changed {
                             self.send_prefs();
                         }
+                        ui.separator();
+                        ui.label(RichText::new("Predictive Cooling:").strong());
+                        ui.horizontal(|ui| {
+                            use crate::config::PredictiveMode;
+                            for (m, lbl) in [
+                                (PredictiveMode::Off, "Off"),
+                                (PredictiveMode::Silent, "Silent"),
+                                (PredictiveMode::Balanced, "Balanced"),
+                                (PredictiveMode::Aggressive, "Aggressive"),
+                            ] {
+                                if ui.selectable_label(snap.predictive.mode == m, lbl).clicked() {
+                                    let _ = self.worker.tx.send(Command::SetPredictiveMode(m));
+                                }
+                            }
+                        });
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Refresh (active window):");

@@ -34,6 +34,20 @@ impl Default for Profile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PredictiveMode {
+    Off,
+    Silent,
+    Balanced,
+    Aggressive,
+}
+
+impl Default for PredictiveMode {
+    fn default() -> Self {
+        PredictiveMode::Balanced
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -51,6 +65,10 @@ pub struct Config {
     pub no_minimize_to_tray: bool,
     /// Launch directly into the system tray without showing the main window.
     pub start_minimized: bool,
+    /// Adaptive Predictive Cooling sensitivity mode.
+    pub predictive_mode: PredictiveMode,
+    /// Self-calibrated online thermal gain (°C per Watt).
+    pub predictive_thermal_gain: Option<f64>,
 }
 
 impl Config {
