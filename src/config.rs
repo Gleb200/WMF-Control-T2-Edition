@@ -69,6 +69,9 @@ pub struct Config {
     pub predictive_mode: PredictiveMode,
     /// Self-calibrated online thermal gain (°C per Watt).
     pub predictive_thermal_gain: Option<f64>,
+    /// Flag indicating if config file did not exist yet (triggers 1-Click Smart Setup).
+    #[serde(skip)]
+    pub is_first_run: bool,
 }
 
 impl Config {
@@ -89,13 +92,15 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        // Settings written under the old project name are picked up once.
+        let p = Self::path();
         let old = Self::base().join("MacFan").join("config.json");
-        let mut c: Config = std::fs::read_to_string(Self::path())
+        let is_first_run = !p.exists() && !old.exists();
+        let mut c: Config = std::fs::read_to_string(&p)
             .or_else(|_| std::fs::read_to_string(old))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        c.is_first_run = is_first_run;
         if c.poll_ms < 500 {
             c.poll_ms = 1000;
         }

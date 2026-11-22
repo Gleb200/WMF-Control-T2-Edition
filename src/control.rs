@@ -52,6 +52,7 @@ pub struct Snapshot {
     pub full_blast: bool,
     pub profile: Profile,
     pub predictive: crate::predictive::PredictiveState,
+    pub smart_setup_msg: Option<String>,
 }
 
 pub enum Command {
@@ -60,6 +61,7 @@ pub enum Command {
     FullBlast(bool),
     SetProfile(Profile),
     SetPredictiveMode(crate::config::PredictiveMode),
+    SmartSetup,
     Reinit,
     SetPoll(u64),
     SetPrefs { fahrenheit: bool, show_all: bool, tray: bool },
@@ -150,6 +152,7 @@ struct Ctx {
     last_tick: Instant,
     predictive_engine: crate::predictive::PredictiveThermalEngine,
     predictive_state: crate::predictive::PredictiveState,
+    smart_setup_msg: Option<(String, Instant)>,
 }
 
 const OVERHEAT_ON: f64 = 90.0;
@@ -184,6 +187,7 @@ fn run(
         last_tick: Instant::now(),
         predictive_engine,
         predictive_state: crate::predictive::PredictiveState::default(),
+        smart_setup_msg: None,
     };
     cx.discover();
     let key_total = cx.smc.key_count().unwrap_or(0);
@@ -243,6 +247,11 @@ fn run(
                     cx.predictive_engine.set_mode(m);
                     cx.cfg.predictive_mode = m;
                     cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SmartSetup) => {
+                    let msg = cx.perform_smart_setup();
+                    cx.smart_setup_msg = Some((msg, Instant::now()));
                     break;
                 }
                 Ok(Command::Reinit) => {
@@ -324,6 +333,71 @@ impl Ctx {
         self.cfg.saved_min.clear();
         self.cfg.save();
         self.discover_sensors();
+        if self.cfg.is_first_run {
+            self.cfg.is_first_run = false;
+            let msg = self.perform_smart_setup();
+            self.smart_setup_msg = Some((msg, Instant::now()));
+        }
+    }
+
+    fn perform_smart_setup(&mut self) -> String {
+        // 1. Scan available sensors to find best CPU and GPU sensors
+        // Priority: TCXC (PECI) -> TC0E / TC0F (Die) -> TC0P -> TC1C..TC8C
+        let cpu_sensor_key = self.sensor_keys.iter()
+            .find(|(k, _, _)| key_str(k) == "TCXC")
+            .or_else(|| self.sensor_keys.iter().find(|(k, _, _)| key_str(k) == "TC0E" || key_str(k) == "TC0F"))
+            .or_else(|| self.sensor_keys.iter().find(|(k, _, _)| key_str(k) == "TC0P"))
+            .or_else(|| self.sensor_keys.iter().find(|(k, _, _)| key_str(k) == "TC1C"))
+            .map(|(k, _, _)| key_str(k))
+            .unwrap_or_else(|| "TCXC".to_string());
+
+        // Check if discrete GPU sensor is present with valid temperature > 10 °C
+        let gpu_sensor_key = self.sensor_keys.iter()
+            .find(|(k, _, _)| key_str(k) == "TG0D" || key_str(k) == "TGDD")
+            .or_else(|| self.sensor_keys.iter().find(|(k, _, _)| key_str(k) == "TG0P"))
+            .map(|(k, _, _)| key_str(k));
+
+        let has_gpu = if let Some(ref gk_str) = gpu_sensor_key {
+            let gk = crate::smc::key(gk_str);
+            self.read_f64_cached(&gk).unwrap_or(0.0) > 10.0
+        } else {
+            false
+        };
+
+        // 2. Configure fan curves: start ramping at 50 °C, reach 100% at 82 °C
+        let low = 50.0;
+        let high = 82.0;
+        let mut summary_parts = Vec::new();
+
+        for i in 0..self.fans.len() {
+            let fan_idx = self.fans[i].index;
+            let chosen_key = if i == 1 && has_gpu {
+                // Fan 2 (right fan) assigned to GPU on dual-fan MacBook Pros
+                gpu_sensor_key.clone().unwrap()
+            } else {
+                cpu_sensor_key.clone()
+            };
+
+            let mode = FanMode::Sensor {
+                key: chosen_key.clone(),
+                low,
+                high,
+            };
+            self.cfg.fans.insert(fan_idx, mode);
+            let s_name = crate::sensors::name(&chosen_key).unwrap_or_else(|| chosen_key.clone());
+            summary_parts.push(format!("Fan {} ({} {:.0}°C -> {:.0}°C)", fan_idx + 1, s_name, low, high));
+        }
+
+        // 3. Set profile to Custom & Predictive Cooling to Balanced
+        self.cfg.profile = Profile::Custom;
+        self.full_blast = false;
+        self.cfg.predictive_mode = crate::config::PredictiveMode::Balanced;
+        self.predictive_engine.set_mode(crate::config::PredictiveMode::Balanced);
+
+        self.cfg.save();
+
+        let desc = summary_parts.join(", ");
+        format!("Auto-configured: {desc} + Predictive Balanced")
     }
 
     /// Hottest CPU / GPU temperature, used by the overheat guard.
@@ -544,6 +618,15 @@ impl Ctx {
         } else {
             self.cfg.poll_ms.clamp(1000, 1500)
         };
+        let smart_msg = if let Some((msg, created)) = &self.smart_setup_msg {
+            if created.elapsed() < Duration::from_secs(8) {
+                Some(msg.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Snapshot {
             fans,
             sensors,
@@ -552,6 +635,7 @@ impl Ctx {
             full_blast: is_blast,
             profile: active_profile,
             predictive: self.predictive_state.clone(),
+            smart_setup_msg: smart_msg,
             ..Default::default()
         }
     }
