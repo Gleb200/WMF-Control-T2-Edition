@@ -61,6 +61,8 @@ pub struct PredictiveThermalEngine {
     hold_time_s: f64,
     /// Release decay rate (°C / second)
     release_rate: f64,
+    /// Base idle/browser power threshold (Watts) below which predictive boost is 0.0 °C
+    idle_power_threshold: f64,
 
     // Runtime filter state
     last_tick: Instant,
@@ -146,6 +148,7 @@ impl PredictiveThermalEngine {
             attack_delay_s: 1.5,
             hold_time_s: 4.5,
             release_rate: 1.8,
+            idle_power_threshold: 20.0,
 
             last_tick: Instant::now(),
             last_temp: 50.0,
@@ -185,6 +188,7 @@ impl PredictiveThermalEngine {
         match mode {
             PredictiveMode::Off => {
                 self.max_boost_cap = 0.0;
+                self.idle_power_threshold = 50.0;
             }
             PredictiveMode::Silent => {
                 self.base_gain = 0.12;
@@ -193,6 +197,7 @@ impl PredictiveThermalEngine {
                 self.attack_delay_s = 2.0;
                 self.hold_time_s = 3.5;
                 self.release_rate = 2.2;
+                self.idle_power_threshold = 25.0;
             }
             PredictiveMode::Balanced => {
                 self.base_gain = 0.20;
@@ -201,6 +206,7 @@ impl PredictiveThermalEngine {
                 self.attack_delay_s = 1.5;
                 self.hold_time_s = 4.5;
                 self.release_rate = 1.8;
+                self.idle_power_threshold = 20.0;
             }
             PredictiveMode::Aggressive => {
                 self.base_gain = 0.28;
@@ -209,6 +215,7 @@ impl PredictiveThermalEngine {
                 self.attack_delay_s = 0.8;
                 self.hold_time_s = 5.5;
                 self.release_rate = 1.4;
+                self.idle_power_threshold = 14.0;
             }
         }
     }
@@ -283,9 +290,9 @@ impl PredictiveThermalEngine {
         }
 
         // 4. False positive protection: Attack Delay
-        // A sustained power jump (> 14W) or sustained CPU load (> 25%) increments spike_duration_s
-        let baseline_power = 14.0;
-        let is_elevated = self.smoothed_power > baseline_power || self.smoothed_load > 25.0;
+        // A sustained power jump above idle_power_threshold increments spike_duration_s
+        let threshold = self.idle_power_threshold;
+        let is_elevated = self.smoothed_power > threshold;
 
         if is_elevated {
             self.spike_duration_s += dt;
@@ -302,11 +309,17 @@ impl PredictiveThermalEngine {
 
         // 5. Feedforward calculation:
         // Predicted boost = ThermalGain * ExcessPower + DerivativeGain * Max(0, dT/dt)
-        let excess_power = (self.smoothed_power - baseline_power).max(0.0);
-        let power_boost = self.adapted_gain * excess_power;
-        let deriv_boost = self.derivative_gain * dt_dt.min(8.0);
-        let raw_boost = attack_factor * (power_boost + deriv_boost);
-        let target_boost = raw_boost.clamp(0.0, self.max_boost_cap);
+        // If smoothed power is below idle_power_threshold (e.g. browsing / idle at 15-19W),
+        // target boost is strictly 0.0 °C so fans remain quiet.
+        let target_boost = if self.smoothed_power <= threshold {
+            0.0
+        } else {
+            let excess_power = self.smoothed_power - threshold;
+            let power_boost = self.adapted_gain * excess_power;
+            let deriv_boost = self.derivative_gain * dt_dt.min(8.0);
+            let raw_boost = attack_factor * (power_boost + deriv_boost);
+            raw_boost.clamp(0.0, self.max_boost_cap)
+        };
 
         // 6. Smooth Release / Hold filter:
         if target_boost >= self.current_boost {
@@ -326,8 +339,9 @@ impl PredictiveThermalEngine {
 
         // 7. Online Adaptation (self-calibrating thermal response):
         // Under sustained load (> 4s), observe physical heating delta per excess Watt
-        if is_elevated && self.spike_duration_s > 4.0 && excess_power > 12.0 && raw_temp > 58.0 {
-            let observed = ((raw_temp - 48.0) / excess_power).clamp(0.08, 0.45);
+        let excess_pwr = (self.smoothed_power - threshold).max(0.0);
+        if is_elevated && self.spike_duration_s > 4.0 && excess_pwr > 10.0 && raw_temp > 62.0 {
+            let observed = ((raw_temp - 55.0) / excess_pwr).clamp(0.08, 0.45);
             let lr = 0.005; // Gentle learning rate per tick
             self.adapted_gain = (1.0 - lr) * self.adapted_gain + lr * observed;
             self.learned_samples += 1;

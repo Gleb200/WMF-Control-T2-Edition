@@ -155,8 +155,8 @@ struct Ctx {
     smart_setup_msg: Option<(String, Instant)>,
 }
 
-const OVERHEAT_ON: f64 = 90.0;
-const OVERHEAT_OFF: f64 = 85.0;
+const OVERHEAT_ON: f64 = 98.0;
+const OVERHEAT_OFF: f64 = 90.0;
 
 fn run(
     smc: Smc,
@@ -364,9 +364,9 @@ impl Ctx {
             false
         };
 
-        // 2. Configure fan curves: start ramping at 50 °C, reach 100% at 82 °C
-        let low = 50.0;
-        let high = 82.0;
+        // 2. Configure fan curves: start ramping at 62 °C, reach 100% at 93 °C
+        let low = 62.0;
+        let high = 93.0;
         let mut summary_parts = Vec::new();
 
         for i in 0..self.fans.len() {
@@ -404,7 +404,10 @@ impl Ctx {
     fn hottest(sensors: &[Sensor]) -> f64 {
         sensors
             .iter()
-            .filter(|s| s.kind == Kind::Temperature && (s.key.starts_with("TC") || s.key.starts_with("TG")))
+            .filter(|s| {
+                s.kind == Kind::Temperature
+                    && (s.key == "TCXC" || s.key == "TC0P" || s.key == "TC0D" || s.key == "TG0D" || s.key == "TG0P")
+            })
             .map(|s| s.value)
             .fold(0.0, f64::max)
     }
@@ -662,7 +665,7 @@ impl Ctx {
                 let effective_input_t = if self.predictive_engine.is_enabled()
                     && (key.starts_with("TC") || key.starts_with("TG"))
                 {
-                    t.max(self.predictive_state.predicted_temp)
+                    t + self.predictive_state.boost_c
                 } else {
                     t
                 };
@@ -677,7 +680,9 @@ impl Ctx {
                 let effective_t = (*peak).max(effective_input_t);
                 let span = (high - low).max(1.0);
                 let r = ((effective_t - low) / span).clamp(0.0, 1.0);
-                let raw_target = default_min + (max - default_min) * r;
+                // Acoustic power curve ratio.powf(1.4) keeps fans quiet (2000-3400 RPM) at 60-75°C
+                let ratio = r.powf(1.4);
+                let raw_target = default_min + (max - default_min) * ratio;
                 let target_clamped = raw_target.clamp(default_min, max);
 
                 // Smooth RPM ramping: max +250 RPM up, max -80 RPM down per cycle

@@ -28,7 +28,7 @@ This fork is specifically enhanced and optimized for **Apple T2 chip models** (M
   * One-click configuration button in the top bar (and automatically applied on clean first launch if no `config.json` exists).
   * Automatically scans SMC sensors and picks the most reliable CPU sensor (`TCXC` -> `TC0E`/`TC0F` -> `TC0P` -> `TC1C`).
   * Detects discrete GPU availability (`TG0D`/`TG0P` > 10 °C).
-  * Sets optimal smooth fan curves (50 °C -> 82 °C) tailored to CPU (Fan 1) and GPU (Fan 2) on dual-fan MacBook Pros, or CPU on single-fan models.
+  * Sets optimal acoustic fan curves (62 °C -> 93 °C, ratio^1.4) tailored to CPU (Fan 1) and GPU (Fan 2) on dual-fan MacBook Pros, or CPU on single-fan models.
   * Activates `Profile::Custom` and `PredictiveMode::Balanced`, instantly saving to `config.json` with a confirmation banner.
 
 * **Streamlined UI & Sensor Panel Redesign:**

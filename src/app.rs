@@ -515,7 +515,7 @@ fn editor_for(f: &FanState, snap: &Snapshot) -> Editor {
         .or_else(|| snap.sensors.iter().find(|s| s.kind == Kind::Temperature))
         .map(|s| s.key.clone())
         .unwrap_or_default();
-    let mut ed = Editor { fan: f.index, choice: 0, rpm: f.default_min.max(f.actual).round(), sensor: default_sensor, low: 50.0, high: 80.0 };
+    let mut ed = Editor { fan: f.index, choice: 0, rpm: f.default_min.max(f.actual).round(), sensor: default_sensor, low: 62.0, high: 93.0 };
     match &f.mode {
         FanMode::Auto => {}
         FanMode::Constant { rpm } => {
@@ -689,7 +689,7 @@ impl eframe::App for App {
                         .fill(Color32::from_rgb(35, 75, 115))
                         .min_size(egui::vec2(95.0, 24.0));
                     if ui.add_enabled(snap.ready && snap.error.is_none(), smart_btn)
-                        .on_hover_text("1-Click Smart Auto-Setup:\nAutomatically selects optimal CPU & GPU sensors, sets optimal fan curves (50°C -> 82°C), and enables Balanced Predictive Cooling.")
+                        .on_hover_text("1-Click Smart Auto-Setup:\nAutomatically selects optimal CPU & GPU sensors, sets quiet acoustic fan curves (62°C -> 93°C), and enables Balanced Predictive Cooling.")
                         .clicked()
                     {
                         let _ = self.worker.tx.send(Command::SmartSetup);
