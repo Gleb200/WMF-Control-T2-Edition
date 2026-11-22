@@ -1,14 +1,14 @@
 # WMF Control: Windows Mac Fan Control (Apple T2 Edition)
 
-[![Release](https://img.shields.io/badge/release-v1.2.0-blue.svg)](https://github.com/Gleb200/WMF-Control-T2-Edition/releases)
+[![Release](https://img.shields.io/badge/release-v1.3.0-blue.svg)](https://github.com/Gleb200/WMF-Control-T2-Edition/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform: Windows 10 | 11 (x64)](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-informational.svg)]()
 
 **Lightweight, low-overhead fan control and temperature monitor for Intel Macs running Windows 10/11 through Boot Camp.** 
 
-This fork is specifically enhanced and optimized for **Apple T2 chip models** (MacBook Pro 16" 2019, MacBook Pro 13"/15" 2018-2020, MacBook Air 2018-2020, iMac Pro, Mac mini 2018), while remaining fully compatible with older Intel Macs.
+This project is specifically enhanced and optimized for **Apple T2 chip models** (MacBook Pro 16" 2019, MacBook Pro 13"/15" 2018-2020, MacBook Air 2018-2020, iMac Pro, Mac mini 2018), while remaining fully compatible with older Intel Macs.
 
-> **Original Author:** [melinoe-ux](https://github.com/melinoe-ux/bootcamp-mac-fan-control-windows) | **Fork & T2 Optimizations:** [Gleb200](https://github.com/Gleb200) | **License:** MIT
+> **WMF Control (Apple T2 Edition)** | **License:** MIT
 
 ---
 
@@ -77,7 +77,7 @@ This fork is specifically enhanced and optimized for **Apple T2 chip models** (M
 
 ## Installation & Quick Start
 
-1. Download **`WMF-Control-T2-v1.2.0-win64.zip`** from [Releases](https://github.com/Gleb200/WMF-Control-T2-Edition/releases).
+1. Download **`WMF-Control-T2-v1.3.0-win64.zip`** from [Releases](https://github.com/Gleb200/WMF-Control-T2-Edition/releases).
 2. Extract the archive into a folder of your choice (e.g. `C:\Users\<YourUser>\AppData\Local\Programs\WMFControl` or any portable folder).
 3. Right-click **`wmf-control.exe`** and select **Run as administrator** (or approve the UAC prompt). The included `inpoutx64.dll` driver provides physical MMIO access to the T2 chip.
 4. Click **`Smart Setup`** (or let it configure automatically on initial launch) to apply recommended sensors and fan curves.
@@ -104,7 +104,7 @@ This fork is specifically enhanced and optimized for **Apple T2 chip models** (M
 | **inpoutx64.dll** (included) | Yes | Yes |
 | WinRing0x64.dll | Yes | Blocked by Windows Defender / driver blocklist |
 
-The SMC on Apple T2 Macs is mapped to physical memory via MMIO (`0xFE0B0000`, discovered via ACPI `APP0001`). `inpoutx64.dll` (by Phil Gibbons, highrez.co.uk) handles physical memory mapping (`MapPhysToLin`).
+The SMC on Apple T2 Macs is mapped to physical memory via MMIO (`0xFE0B0000`, discovered via ACPI `APP0001`). `inpoutx64.dll` handles physical memory mapping (`MapPhysToLin`).
 
 ---
 
@@ -139,10 +139,7 @@ If you find WMF Control useful and would like to support independent open-source
 
 ---
 
-## Acknowledgments & License
+## License
 
-* **melinoe-ux** for the original [bootcamp-mac-fan-control-windows](https://github.com/melinoe-ux/bootcamp-mac-fan-control-windows) project.
-* Phil Gibbons for the **InpOut32/64** driver ([driver/license.txt](driver/license.txt)).
 * Linux `applesmc` kernel driver maintainers and the `t2linux` project for hardware research.
-
-Licensed under the [MIT License](LICENSE).
+* Licensed under the [MIT License](LICENSE).

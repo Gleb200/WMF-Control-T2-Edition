@@ -1,4 +1,4 @@
-// WMF Control (Windows Mac Fan Control) - by melinoe-ux (https://github.com/melinoe-ux) - MIT License
+﻿// WMF Control (Windows Mac Fan Control) - MIT License
 use crate::config::{Config, FanMode};
 use crate::control::{Command, FanState, Snapshot, Worker};
 use crate::sensors::Kind;
@@ -614,17 +614,12 @@ impl eframe::App for App {
         egui::Panel::top("top").show(root, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::APP_NAME).strong().size(18.0)).on_hover_text(crate::APP_FULL_NAME);
-                ui.hyperlink_to(RichText::new(format!("by {}", crate::AUTHOR)).weak(), crate::AUTHOR_URL);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("About", |ui| {
                         ui.label(RichText::new(format!("{} v{}", crate::APP_NAME, crate::VERSION)).strong().size(16.0));
                         ui.label(crate::APP_FULL_NAME);
                         ui.label("Fan control and sensor monitor for Intel Macs running Windows (Boot Camp).");
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Made by");
-                            ui.hyperlink_to(crate::AUTHOR, crate::AUTHOR_URL);
-                        });
                         ui.hyperlink_to("Source code on GitHub", crate::REPO_URL);
                         ui.label(RichText::new("MIT License").weak());
                     });

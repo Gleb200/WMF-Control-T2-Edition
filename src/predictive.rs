@@ -1,4 +1,4 @@
-// WMF Control (Windows Mac Fan Control) - by melinoe-ux & Gleb200 - MIT License
+﻿// WMF Control (Windows Mac Fan Control) - MIT License
 //! Adaptive Predictive Cooling (Feedforward Thermal Control).
 //!
 //! Anticipates thermal surges by monitoring instantaneous CPU Package Power (Watts),
