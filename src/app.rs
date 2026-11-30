@@ -1,6 +1,6 @@
 ﻿// WMF Control (Windows Mac Fan Control) - MIT License
 use crate::config::{Config, FanMode};
-use crate::control::{Command, FanState, Snapshot, Worker};
+use crate::control::{Command, FanState, Snapshot, Worker, VIRTUAL_HIGHEST_KEY, highest_hot_sensor};
 use crate::sensors::Kind;
 use crate::tray::{Tray, WindowCtl};
 use eframe::egui::{self, Color32, RichText};
@@ -142,6 +142,24 @@ pub struct App {
     autostart: bool,
     autostart_err: Option<String>,
     poll_ms: u64,
+    /// Tray icon: show temperature
+    tray_show_temp: bool,
+    /// Tray icon: sensor key (empty = highest)
+    tray_temp_sensor: String,
+    /// CPU Clock Control UI state
+    cpu_clock_tab_open: bool,
+    /// Whether the Preferences window is open.
+    prefs_open: bool,
+    /// CPU Clock Control: thermal frequency scaling enabled.
+    cpu_thermal_enabled: bool,
+    /// CPU Clock Control: temperature where the ramp starts (°C).
+    cpu_thermal_start: f64,
+    /// CPU Clock Control: temperature where the floor frequency is reached (°C).
+    cpu_thermal_max: f64,
+    /// CPU Clock Control: floor frequency (MHz).
+    cpu_thermal_min_mhz: u32,
+    /// CPU Clock Control: per-app profiles (exe name -> MHz, 0 = unlimited).
+    cpu_app_profiles: std::collections::BTreeMap<String, u32>,
     ctx: egui::Context,
     win: Arc<WindowCtl>,
     tray: Option<Tray>,
@@ -149,7 +167,14 @@ pub struct App {
 
 fn spawn(ctx: &egui::Context, demo: bool, no_mmio: bool, is_hidden: Arc<std::sync::atomic::AtomicBool>) -> Worker {
     let c = ctx.clone();
-    Worker::spawn(move || crate::open_smc(demo, no_mmio), move || c.request_repaint(), is_hidden, no_mmio)
+    // The simulated SMC of the demo mode must never touch the real power plan.
+    Worker::spawn(
+        move || crate::open_smc(demo, no_mmio),
+        move || c.request_repaint(),
+        is_hidden,
+        no_mmio,
+        !demo,
+    )
 }
 
 impl App {
@@ -165,7 +190,7 @@ impl App {
         }
         let worker = spawn(&ctx, demo, no_mmio, win.hidden.clone());
         let worker_slot = Arc::new(Mutex::new(worker.clone()));
-        let tray = Tray::new(worker_slot.clone(), win.clone(), ctx.clone()).ok();
+        let tray = Tray::new_with_config(worker_slot.clone(), win.clone(), ctx.clone(), &cfg).ok();
         let autostart = autostart_is_enabled();
         if autostart {
             let _ = set_autostart(true);
@@ -183,6 +208,15 @@ impl App {
             autostart,
             autostart_err: None,
             poll_ms: cfg.poll_ms,
+            tray_show_temp: cfg.tray_show_temp,
+            tray_temp_sensor: cfg.tray_temp_sensor,
+            cpu_clock_tab_open: false,
+            prefs_open: false,
+            cpu_thermal_enabled: cfg.cpu_thermal_scaling_enabled,
+            cpu_thermal_start: cfg.cpu_thermal_scaling_start,
+            cpu_thermal_max: cfg.cpu_thermal_scaling_max,
+            cpu_thermal_min_mhz: cfg.cpu_thermal_scaling_min_mhz,
+            cpu_app_profiles: cfg.cpu_app_profiles.clone(),
             ctx,
             win,
             tray,
@@ -219,6 +253,9 @@ impl App {
                 tip += &format!("\nFan {}: {:.0} RPM", f.index + 1, f.actual);
             }
             t.set_tooltip(tip);
+
+            // Update temperature icon in tray
+            t.update_temp_icon(&self.worker_slot);
         }
     }
 
@@ -375,7 +412,16 @@ impl App {
                             let s_name = snap.sensors.iter().find(|s| &s.key == key).map(|s| s.name.as_str()).unwrap_or(key);
                             let target_str = f.requested.map(|r| format!(" | Target: {:.0} RPM", r)).unwrap_or_default();
                             let boost_str = f.predictive_boost.map(|b| format!(" [+{:.0}°C]", b)).unwrap_or_default();
-                            (format!("{s_name} ({low:.0}°C -> {high:.0}°C){target_str}{boost_str}"), Color32::from_rgb(255, 170, 60))
+                            let src_str = if key == VIRTUAL_HIGHEST_KEY {
+                                if let Some((_, _, hottest_name)) = highest_hot_sensor(&snap.sensors) {
+                                    format!(" [src: {hottest_name}]")
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            };
+                            (format!("{s_name} ({low:.0}°C -> {high:.0}°C){target_str}{boost_str}{src_str}"), Color32::from_rgb(255, 170, 60))
                         }
                     }
                 };
@@ -406,6 +452,9 @@ impl App {
             });
         });
         ui.add_space(4.0);
+        if let Some((value, _, name)) = highest_hot_sensor(&snap.sensors) {
+            ui.label(RichText::new(format!("Highest: {} ({name})", self.fmt_temp(value))).strong().color(temp_color(value)));
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for kind in [Kind::Temperature, Kind::Power, Kind::Voltage, Kind::Current] {
                 let mut items: Vec<_> = snap.sensors.iter().filter(|s| s.kind == kind).collect();
@@ -419,7 +468,7 @@ impl App {
                     egui::Grid::new(kind.title()).striped(true).num_columns(3).show(ui, |ui| {
                         for s in items {
                             ui.label(&s.name);
-                            ui.label(RichText::new(&s.key).weak().monospace());
+                            ui.label(RichText::new(if s.key == VIRTUAL_HIGHEST_KEY { "MAX" } else { &s.key }).weak().monospace());
                             let mut t = RichText::new(self.fmt_value(kind, s.value)).strong();
                             if kind == Kind::Temperature {
                                 t = t.color(temp_color(s.value));
@@ -433,13 +482,290 @@ impl App {
         });
     }
 
+    /// CPU Clock Control UI panel
+    fn cpu_clock_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let mut changed = false;
+
+        // Current status (read from the power worker, never from the UI thread).
+        let status = crate::cpupower::get_cpu_clock_control()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        ui.horizontal(|ui| {
+            ui.label("Thermal Frequency Scaling:");
+            if ui.checkbox(&mut self.cpu_thermal_enabled, "Enable").changed() {
+                changed = true;
+            }
+            if self.cpu_thermal_enabled && status.enabled {
+                ui.label(RichText::new("ACTIVE").strong().color(Color32::from_rgb(100, 255, 150)));
+            } else if self.cpu_thermal_enabled {
+                ui.label(RichText::new("Waiting for temperature").weak());
+            } else {
+                ui.label(RichText::new("Inactive").weak());
+            }
+        });
+
+        if self.cpu_thermal_enabled {
+            ui.add_space(4.0);
+            ui.label("Below the start temperature the CPU runs unrestricted. Above it the maximum frequency is reduced linearly until the floor frequency is reached.");
+
+            ui.horizontal(|ui| {
+                ui.label("Start reducing at:");
+                if ui.add(egui::Slider::new(&mut self.cpu_thermal_start, 50.0..=90.0).suffix("°C")).changed() {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Floor frequency at:");
+                if ui.add(egui::Slider::new(&mut self.cpu_thermal_max, 60.0..=110.0).suffix("°C")).changed() {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Minimum frequency:");
+                if ui.add(egui::Slider::new(&mut self.cpu_thermal_min_mhz, 1200..=3500).suffix(" MHz")).changed() {
+                    changed = true;
+                }
+            });
+            if self.cpu_thermal_start >= self.cpu_thermal_max {
+                ui.label(RichText::new("Start temperature must be below the floor temperature").color(Color32::from_rgb(240, 90, 80)).small());
+            }
+            // The thermal policy uses the hottest sensor, not only the CPU.
+            if let Some((value, _, name)) = highest_hot_sensor(&snap.sensors) {
+                let shown = if self.fahrenheit { value * 9.0 / 5.0 + 32.0 } else { value };
+                ui.label(RichText::new(format!("Current highest sensor: {shown:.0} ({name})")).weak().small());
+            }
+        }
+
+        if status.last_cpu_limit > 0 {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Current limit: {} MHz", status.last_cpu_limit)).strong().color(Color32::from_rgb(255, 170, 50)));
+            });
+        }
+        if let Some(err) = &status.error {
+            ui.label(RichText::new(format!("CPU clock control: {err}")).color(Color32::from_rgb(240, 90, 80)).small());
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // Per-App Profiles
+        ui.label(RichText::new("Per-App Frequency Profiles:").strong());
+        ui.label("Frequency limits for specific applications (executable name). 0 = unlimited.");
+        ui.add_space(4.0);
+
+        // Preset examples
+        ui.horizontal(|ui| {
+            if ui.button("Add Game Preset (2500 MHz)").clicked() {
+                self.cpu_app_profiles.insert("game.exe".to_string(), 2500);
+                changed = true;
+            }
+            if ui.button("Add Browser Preset (0 = unlimited)").clicked() {
+                self.cpu_app_profiles.insert("firefox.exe".to_string(), 0);
+                self.cpu_app_profiles.insert("chrome.exe".to_string(), 0);
+                self.cpu_app_profiles.insert("msedge.exe".to_string(), 0);
+                changed = true;
+            }
+            if ui.button("Add Creative Preset (0 = unlimited)").clicked() {
+                self.cpu_app_profiles.insert("Photoshop.exe".to_string(), 0);
+                self.cpu_app_profiles.insert("AfterFX.exe".to_string(), 0);
+                self.cpu_app_profiles.insert("Premiere.exe".to_string(), 0);
+                changed = true;
+            }
+        });
+
+        // Add an arbitrary executable
+        ui.horizontal(|ui| {
+            let mut name = String::new();
+            ui.add(egui::TextEdit::singleline(&mut name).hint_text("program.exe").desired_width(160.0));
+            if ui.button("Add").clicked() {
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    self.cpu_app_profiles.entry(name).or_insert(0);
+                    changed = true;
+                }
+            }
+        });
+
+        // List existing profiles
+        if !self.cpu_app_profiles.is_empty() {
+            ui.add_space(4.0);
+            let profiles: Vec<(String, u32)> = self.cpu_app_profiles.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            egui::Grid::new("cpu_app_profiles").striped(true).num_columns(4).show(ui, |ui| {
+                for (exe, mhz) in &profiles {
+                    ui.label(exe);
+                    let mut m = *mhz;
+                    if ui.add(egui::DragValue::new(&mut m).suffix(" MHz").range(0..=5000)).changed() {
+                        self.cpu_app_profiles.insert(exe.clone(), m);
+                        changed = true;
+                    }
+                    ui.label(if *mhz == 0 { "Unlimited" } else { "" });
+                    if ui.button("Remove").clicked() {
+                        self.cpu_app_profiles.remove(exe);
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        match &status.foreground_exe {
+            Some(exe) => { ui.label(RichText::new(format!("Foreground application: {exe}")).weak().small()); }
+            None => { ui.label(RichText::new("Foreground application: unknown").weak().small()); }
+        }
+        ui.label(RichText::new("The limit of the foreground application is combined with the thermal limit; the lower one always wins.").weak().small());
+
+        if changed {
+            self.save_cpu_clock_settings();
+        }
+    }
+
+    /// Persist the CPU clock settings and hand them over to the control worker.
+    fn save_cpu_clock_settings(&mut self) {
+        let mut cfg = Config::load();
+        cfg.cpu_thermal_scaling_enabled = self.cpu_thermal_enabled;
+        cfg.cpu_thermal_scaling_start = self.cpu_thermal_start;
+        cfg.cpu_thermal_scaling_max = self.cpu_thermal_max;
+        cfg.cpu_thermal_scaling_min_mhz = self.cpu_thermal_min_mhz;
+        cfg.cpu_app_profiles = self.cpu_app_profiles.clone();
+        cfg.save();
+        let _ = self.worker.tx.send(Command::SetCpuClock(crate::cpupower::CpuClockSettings {
+            thermal_enabled: self.cpu_thermal_enabled,
+            start_c: self.cpu_thermal_start,
+            max_c: self.cpu_thermal_max,
+            min_mhz: self.cpu_thermal_min_mhz,
+            app_profiles: self.cpu_app_profiles.clone(),
+        }));
+    }
+
+    /// Body of the Preferences window.
+    ///
+    /// It lives in its own `egui::Window` and not in a menu popup: a click
+    /// into the drop-down list of the sensor combo box would otherwise be
+    /// treated as a click outside of the menu and close the Preferences.
+    fn preferences_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let mut changed = ui.checkbox(&mut self.fahrenheit, "Show °F").changed();
+        changed |= ui.checkbox(&mut self.show_all, "Show all sensors").changed();
+        changed |= ui.checkbox(&mut self.minimize_to_tray, "Minimize to system tray").changed();
+        if ui.checkbox(&mut self.start_minimized, "Start minimized to tray").changed() {
+            let mut c = Config::load();
+            c.start_minimized = self.start_minimized;
+            c.save();
+        }
+        let mut auto = self.autostart;
+        if ui.checkbox(&mut auto, "Start with Windows (Task Scheduler, no UAC)").changed() {
+            match set_autostart(auto) {
+                Ok(()) => {
+                    self.autostart = auto;
+                    self.autostart_err = None;
+                }
+                Err(e) => {
+                    self.autostart_err = Some(e.to_string());
+                }
+            }
+        }
+        if let Some(err) = &self.autostart_err {
+            ui.label(RichText::new(format!("Autostart error: {err}")).color(Color32::from_rgb(240, 90, 80)).small());
+        }
+
+        ui.separator();
+        ui.label(RichText::new("Tray Icon:").strong());
+        let mut tray_changed = ui.checkbox(&mut self.tray_show_temp, "Show temperature in system tray").changed();
+        if self.tray_show_temp {
+            ui.indent("tray_sensor", |ui| {
+                let temps: Vec<_> = snap.sensors.iter().filter(|s| s.kind == Kind::Temperature).cloned().collect();
+                let mut sensor_key = self.tray_temp_sensor.clone();
+                if sensor_key.is_empty() {
+                    sensor_key = crate::control::VIRTUAL_HIGHEST_KEY.to_string();
+                }
+                // The virtual sensor is shown as "MAX", never as its internal key.
+                let label = match temps.iter().find(|s| s.key == sensor_key) {
+                    Some(s) if s.key == VIRTUAL_HIGHEST_KEY => "Highest Temp Overall (MAX)".to_string(),
+                    Some(s) => format!("{} ({})", s.name, s.key),
+                    None => "Highest Temp Overall (MAX)".to_string(),
+                };
+                egui::ComboBox::from_label("Sensor")
+                    .selected_text(label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        // Add "Highest Temp Overall" as first option
+                        let highest = crate::control::highest_hot_sensor(&snap.sensors);
+                        if let Some((_, _, hottest_name)) = highest {
+                            ui.selectable_value(&mut sensor_key, crate::control::VIRTUAL_HIGHEST_KEY.to_string(),
+                                format!("Highest Temp Overall (MAX, current: {hottest_name})"));
+                        } else {
+                            ui.selectable_value(&mut sensor_key, crate::control::VIRTUAL_HIGHEST_KEY.to_string(),
+                                "Highest Temp Overall (MAX)");
+                        }
+                        for s in &temps {
+                            if s.key != crate::control::VIRTUAL_HIGHEST_KEY {
+                                let t = if self.fahrenheit { s.value * 9.0 / 5.0 + 32.0 } else { s.value };
+                                ui.selectable_value(&mut sensor_key, s.key.clone(),
+                                    format!("{} ({}) - {t:.0}°", s.name, s.key));
+                            }
+                        }
+                    });
+                if sensor_key != self.tray_temp_sensor {
+                    self.tray_temp_sensor = if sensor_key == crate::control::VIRTUAL_HIGHEST_KEY { String::new() } else { sensor_key };
+                    tray_changed = true;
+                }
+            });
+        }
+        if tray_changed {
+            let mut c = Config::load();
+            c.tray_show_temp = self.tray_show_temp;
+            c.tray_temp_sensor = self.tray_temp_sensor.clone();
+            c.save();
+            if let Some(tray) = &mut self.tray {
+                tray.update_config(&c);
+            }
+        }
+
+        if changed {
+            self.send_prefs();
+        }
+        ui.separator();
+        ui.label(RichText::new("Predictive Cooling:").strong());
+        ui.horizontal(|ui| {
+            use crate::config::PredictiveMode;
+            for (m, lbl) in [
+                (PredictiveMode::Off, "Off"),
+                (PredictiveMode::Silent, "Silent"),
+                (PredictiveMode::Balanced, "Balanced"),
+                (PredictiveMode::Aggressive, "Aggressive"),
+            ] {
+                if ui.selectable_label(snap.predictive.mode == m, lbl).clicked() {
+                    let _ = self.worker.tx.send(Command::SetPredictiveMode(m));
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Refresh (active window):");
+            for ms in [1000u64, 1500, 2000, 5000] {
+                if ui.selectable_label(self.poll_ms == ms, format!("{:.1}s", ms as f64 / 1000.0)).clicked() {
+                    self.poll_ms = ms;
+                    let _ = self.worker.tx.send(Command::SetPoll(ms));
+                }
+            }
+        });
+        ui.label(RichText::new("Background mode: 2.0s, polling only active fan/CPU sensors").weak().small());
+    }
+
     fn editor_ui(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let Some(ed) = &mut self.editor else { return };
         let Some(fan) = snap.fans.iter().find(|f| f.index == ed.fan).cloned() else {
             self.editor = None;
             return;
         };
-        let temps: Vec<_> = snap.sensors.iter().filter(|s| s.kind == Kind::Temperature).cloned().collect();
+        let mut temps: Vec<_> = snap.sensors.iter().filter(|s| s.kind == Kind::Temperature).cloned().collect();
+        // Add virtual "Highest Temp Overall" sensor at the top
+        if let Some(highest) = temps.iter().find(|s| s.key == VIRTUAL_HIGHEST_KEY).cloned() {
+            temps.retain(|s| s.key != VIRTUAL_HIGHEST_KEY);
+            temps.insert(0, highest);
+        }
         let mut open = true;
         let mut result: Option<Option<FanMode>> = None;
         let fahrenheit = self.fahrenheit;
@@ -656,60 +982,9 @@ impl eframe::App for App {
                         ui.separator();
                         ui.label(RichText::new("Thank you for supporting independent open-source software!").weak().small());
                     }).response.on_hover_text("Support independent open-source development (Boosty or Crypto)");
-                    ui.menu_button("Preferences", |ui| {
-                        let mut changed = ui.checkbox(&mut self.fahrenheit, "Show °F").changed();
-                        changed |= ui.checkbox(&mut self.show_all, "Show all sensors").changed();
-                        changed |= ui.checkbox(&mut self.minimize_to_tray, "Minimize to system tray").changed();
-                        if ui.checkbox(&mut self.start_minimized, "Start minimized to tray").changed() {
-                            let mut c = Config::load();
-                            c.start_minimized = self.start_minimized;
-                            c.save();
-                        }
-                        let mut auto = self.autostart;
-                        if ui.checkbox(&mut auto, "Start with Windows (Task Scheduler, no UAC)").changed() {
-                            match set_autostart(auto) {
-                                Ok(()) => {
-                                    self.autostart = auto;
-                                    self.autostart_err = None;
-                                }
-                                Err(e) => {
-                                    self.autostart_err = Some(e.to_string());
-                                }
-                            }
-                        }
-                        if let Some(err) = &self.autostart_err {
-                            ui.label(RichText::new(format!("Autostart error: {err}")).color(Color32::from_rgb(240, 90, 80)).small());
-                        }
-                        if changed {
-                            self.send_prefs();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Predictive Cooling:").strong());
-                        ui.horizontal(|ui| {
-                            use crate::config::PredictiveMode;
-                            for (m, lbl) in [
-                                (PredictiveMode::Off, "Off"),
-                                (PredictiveMode::Silent, "Silent"),
-                                (PredictiveMode::Balanced, "Balanced"),
-                                (PredictiveMode::Aggressive, "Aggressive"),
-                            ] {
-                                if ui.selectable_label(snap.predictive.mode == m, lbl).clicked() {
-                                    let _ = self.worker.tx.send(Command::SetPredictiveMode(m));
-                                }
-                            }
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Refresh (active window):");
-                            for ms in [1000u64, 1500, 2000, 5000] {
-                                if ui.selectable_label(self.poll_ms == ms, format!("{:.1}s", ms as f64 / 1000.0)).clicked() {
-                                    self.poll_ms = ms;
-                                    let _ = self.worker.tx.send(Command::SetPoll(ms));
-                                }
-                            }
-                        });
-                        ui.label(RichText::new("Background mode: 2.0s, polling only active fan/CPU sensors").weak().small());
-                    });
+                    if ui.button("Preferences").clicked() {
+                        self.prefs_open = !self.prefs_open;
+                    }
                     if self.tray.is_some() && ui.button("Hide to tray").on_hover_text("Keeps running in the background; click the tray icon to come back").clicked() {
                         self.win.hide();
                     }
@@ -723,6 +998,9 @@ impl eframe::App for App {
                         let _ = self.worker.tx.send(Command::SmartSetup);
                     }
                     self.full_blast_button(ui, &snap);
+                    if ui.button("CPU Clock Control").clicked() {
+                        self.cpu_clock_tab_open = !self.cpu_clock_tab_open;
+                    }
                 });
             });
             if let Some(msg) = &snap.smart_setup_msg {
@@ -738,7 +1016,43 @@ impl eframe::App for App {
                         });
                     });
             }
+
+            // CPU Clock Control Panel
+            if self.cpu_clock_tab_open {
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(30, 35, 50))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(80, 120, 200)))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("[CPU]").strong().color(Color32::from_rgb(100, 200, 255)).size(16.0));
+                            ui.label(RichText::new("CPU Clock Control").strong().size(16.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("✕").clicked() {
+                                    self.cpu_clock_tab_open = false;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        self.cpu_clock_ui(ui, &snap);
+                    });
+            }
         });
+
+        // The Preferences live in their own window instead of a menu popup: a
+        // click into the drop-down list of the sensor combo box would close a
+        // menu popup, but not this window.
+        if self.prefs_open {
+            let mut open = self.prefs_open;
+            egui::Window::new("Preferences")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+                .show(ctx, |ui| self.preferences_ui(ui, &snap));
+            self.prefs_open = open;
+        }
 
         egui::Panel::bottom("status").show(root, |ui| {
             ui.horizontal(|ui| {

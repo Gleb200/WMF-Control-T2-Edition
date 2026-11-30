@@ -8,6 +8,7 @@
 //! (`FnMd` / `FS!` + `FnTg`) is used as a fallback.
 
 use crate::config::{Config, FanMode, Profile};
+use crate::cpupower::{update_cpu_clock, CpuClockSettings};
 use crate::sensors::{self, Kind};
 use crate::smc::{Key, Smc, key, key_str};
 use std::collections::HashMap;
@@ -16,6 +17,30 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Virtual sensor key for "Highest Temp Overall".
+pub const VIRTUAL_HIGHEST_KEY: &str = "__HIGHEST_TEMP__";
+
+/// Find the hottest "hot" sensor and return (value, key, name).
+/// Considers: CPU PECI (TCXC), CPU Die (TC0E/TC0F), CPU Package (TC0P/TC0D/TC1C),
+/// dGPU Die (TG0D/TGDD), dGPU Proximity (TG0P), PCH (TPCD).
+pub fn highest_hot_sensor(sensors: &[Sensor]) -> Option<(f64, String, String)> {
+    // Only use live, plausible thermal readings.  In particular, zeroed or stale
+    // SMC values must never make the MAX sensor appear cool.
+    sensors
+        .iter()
+        .filter(|s| {
+            s.kind == Kind::Temperature
+                && s.value.is_finite()
+                && s.value > 0.0
+                && s.value <= 125.0
+                && (s.key.starts_with("TC")
+                    || s.key.starts_with("TG")
+                    || matches!(s.key.as_str(), "TPCD" | "TN0P" | "TW0P" | "TM0P"))
+        })
+        .max_by(|a, b| a.value.partial_cmp(&b.value).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|s| (s.value, s.key.clone(), s.name.clone()))
+}
 
 #[derive(Clone, Debug)]
 pub struct FanState {
@@ -65,6 +90,7 @@ pub enum Command {
     Reinit,
     SetPoll(u64),
     SetPrefs { fahrenheit: bool, show_all: bool, tray: bool },
+    SetCpuClock(CpuClockSettings),
     Quit,
 }
 
@@ -78,26 +104,20 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(
-        open: impl FnOnce() -> anyhow::Result<Smc> + Send + 'static,
+        // The closure has to be callable more than once: the worker reopens the
+        // SMC when it recovers from a panic or a lost connection.
+        open: impl Fn() -> anyhow::Result<Smc> + Send + 'static,
         repaint: impl Fn() + Send + 'static,
         is_hidden: Arc<AtomicBool>,
         no_mmio: bool,
+        allow_cpu_clock: bool,
     ) -> Self {
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let sh = shared.clone();
         let handle = std::thread::Builder::new()
             .name("smc-worker".into())
-            .spawn(move || match open() {
-                Ok(smc) => run(smc, rx, sh, repaint, is_hidden, no_mmio),
-                Err(e) => {
-                    let mut s = sh.lock().unwrap();
-                    s.error = Some(format!("{e:#}"));
-                    s.ready = true;
-                    drop(s);
-                    repaint();
-                }
-            })
+            .spawn(move || run(open, rx, sh, repaint, is_hidden, no_mmio, allow_cpu_clock))
             .expect("spawn worker");
         Worker { tx, shared, handle: Arc::new(Mutex::new(Some(handle))) }
     }
@@ -153,19 +173,37 @@ struct Ctx {
     predictive_engine: crate::predictive::PredictiveThermalEngine,
     predictive_state: crate::predictive::PredictiveState,
     smart_setup_msg: Option<(String, Instant)>,
+    /// CPU Clock Control: thermal frequency scaling active
+    cpu_clock_active: bool,
+    /// Last applied CPU frequency limit (MHz, 0 = unlimited)
+    last_cpu_limit: u32,
+    /// True while a CPU limit may be applied (a final update has to release it).
+    cpu_clock_requested: bool,
+    /// True after the first update was sent to the power worker.
+    cpu_clock_started: bool,
+    /// False in demo mode: the simulated SMC must never touch the real power plan.
+    allow_cpu_clock: bool,
+    /// Failed raw SMC reads in the current tick.
+    smc_read_failures: u32,
+    /// Successful raw SMC reads in the current tick.
+    smc_read_successes: u32,
 }
 
 const OVERHEAT_ON: f64 = 98.0;
 const OVERHEAT_OFF: f64 = 90.0;
+/// A gap of more than this many seconds between two ticks means that the
+/// system was suspended or that the SMC stopped answering.
+const WATCHDOG_GAP: Duration = Duration::from_secs(10);
+/// Consecutive ticks without a readable fan speed before the SMC is rebuilt.
+const SMC_ERROR_LIMIT: u32 = 3;
 
-fn run(
-    smc: Smc,
-    rx: Receiver<Command>,
-    shared: Arc<Mutex<Snapshot>>,
-    repaint: impl Fn(),
-    is_hidden: Arc<AtomicBool>,
+/// Build a fresh worker context (opens the SMC and discovers the fans).
+fn build_ctx(
+    open: &impl Fn() -> anyhow::Result<Smc>,
     no_mmio: bool,
-) {
+    allow_cpu_clock: bool,
+) -> anyhow::Result<Ctx> {
+    let smc = open()?;
     let cfg = Config::load();
     let predictive_engine = crate::predictive::PredictiveThermalEngine::new(
         cfg.predictive_mode,
@@ -188,15 +226,126 @@ fn run(
         predictive_engine,
         predictive_state: crate::predictive::PredictiveState::default(),
         smart_setup_msg: None,
+        cpu_clock_active: false,
+        last_cpu_limit: 0,
+        cpu_clock_requested: false,
+        cpu_clock_started: false,
+        allow_cpu_clock,
+        smc_read_failures: 0,
+        smc_read_successes: 0,
     };
     cx.discover();
-    let key_total = cx.smc.key_count().unwrap_or(0);
-    let transport = cx.smc.transport_name();
+    Ok(cx)
+}
+
+/// Result of a protected (panic-safe) tick.
+enum TickOutcome {
+    /// The tick completed normally.
+    Snapshot(Snapshot),
+    /// The tick panicked; the worker was restarted with a fresh SMC.
+    Restarted,
+    /// The tick panicked and the SMC could not be reopened.
+    Failed(anyhow::Error),
+}
+
+/// True when the gap between two ticks is too large: the system was
+/// suspended (Sleep/Hibernate) or the SMC stopped answering.
+fn watchdog_expired(last_tick: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_tick) > WATCHDOG_GAP
+}
+
+/// Run one tick with panic protection.
+///
+/// A panic inside the tick (a bug in the SMC parsing, in the fan
+/// calculation or in any other worker code) must not kill the worker thread
+/// for good: the context is rebuilt from scratch, the fan modes are applied
+/// again and the worker continues with a fresh SMC.
+fn guarded_tick<F>(
+    cx: &mut Ctx,
+    tick: F,
+    open: &impl Fn() -> anyhow::Result<Smc>,
+    no_mmio: bool,
+    allow_cpu_clock: bool,
+) -> TickOutcome
+where
+    F: FnOnce(&mut Ctx) -> Snapshot,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(cx))) {
+        Ok(snap) => TickOutcome::Snapshot(snap),
+        Err(_) => {
+            crate::debug_log("SMC worker panicked - restarting it");
+            std::thread::sleep(Duration::from_secs(2));
+            match build_ctx(open, no_mmio, allow_cpu_clock) {
+                Ok(mut fresh) => {
+                    fresh.reapply_fans();
+                    *cx = fresh;
+                    TickOutcome::Restarted
+                }
+                Err(e) => TickOutcome::Failed(e),
+            }
+        }
+    }
+}
+
+fn run(
+    open: impl Fn() -> anyhow::Result<Smc> + Send + 'static,
+    rx: Receiver<Command>,
+    shared: Arc<Mutex<Snapshot>>,
+    repaint: impl Fn(),
+    is_hidden: Arc<AtomicBool>,
+    no_mmio: bool,
+    allow_cpu_clock: bool,
+) {
+    let mut cx = match build_ctx(&open, no_mmio, allow_cpu_clock) {
+        Ok(cx) => cx,
+        Err(e) => {
+            let mut s = shared.lock().unwrap();
+            s.error = Some(format!("{e:#}"));
+            s.ready = true;
+            drop(s);
+            repaint();
+            return;
+        }
+    };
+    let mut transport = cx.smc.transport_name();
+    let mut key_total = cx.smc.key_count().unwrap_or(0);
 
     loop {
         let hidden = is_hidden.load(Ordering::Relaxed);
         let start = Instant::now();
-        let snap = cx.tick(hidden);
+
+        // Watchdog: a long gap between two ticks means that the system was
+        // suspended (Sleep/Hibernate) or that the SMC stopped answering.
+        // The connection is rebuilt and the fan modes are applied again.
+        if watchdog_expired(cx.last_tick, start) {
+            crate::debug_log("SMC watchdog: long gap between ticks, reinitialising the SMC");
+            cx.force_reinit();
+        }
+
+        // A panic inside the tick must not kill the worker for good.
+        let snap = match guarded_tick(
+            &mut cx,
+            |cx| cx.tick(hidden),
+            &open,
+            no_mmio,
+            allow_cpu_clock,
+        ) {
+            TickOutcome::Snapshot(snap) => snap,
+            TickOutcome::Restarted => {
+                transport = cx.smc.transport_name();
+                key_total = cx.smc.key_count().unwrap_or(0);
+                continue;
+            }
+            TickOutcome::Failed(e) => {
+                let mut s = shared.lock().unwrap();
+                s.error = Some(format!("{e:#}"));
+                s.ready = true;
+                drop(s);
+                repaint();
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
         {
             let mut s = shared.lock().unwrap();
             *s = snap;
@@ -204,9 +353,9 @@ fn run(
             s.key_total = key_total;
             s.ready = true;
         }
-        if !hidden {
-            repaint();
-        }
+        // The UI thread is woken up on every cycle - also while the window is
+        // hidden in the tray, because the numeric tray icon has to keep updating.
+        repaint();
 
         let poll_ms = if hidden {
             cx.cfg.poll_ms.max(2000)
@@ -269,6 +418,15 @@ fn run(
                     cx.cfg.show_all_sensors = show_all;
                     cx.cfg.save();
                     cx.discover_sensors();
+                    break;
+                }
+                Ok(Command::SetCpuClock(settings)) => {
+                    cx.cfg.cpu_thermal_scaling_enabled = settings.thermal_enabled;
+                    cx.cfg.cpu_thermal_scaling_start = settings.start_c;
+                    cx.cfg.cpu_thermal_scaling_max = settings.max_c;
+                    cx.cfg.cpu_thermal_scaling_min_mhz = settings.min_mhz;
+                    cx.cfg.cpu_app_profiles = settings.app_profiles;
+                    cx.cfg.save();
                     break;
                 }
                 Err(RecvTimeoutError::Timeout) => break,
@@ -364,7 +522,7 @@ impl Ctx {
             false
         };
 
-        // 2. Configure fan curves: start ramping at 62 °C, reach 100% at 93 °C
+        // 2. Configure fan curves: start ramping at 62 �C, reach 100% at 93 �C
         let low = 62.0;
         let high = 93.0;
         let mut summary_parts = Vec::new();
@@ -385,7 +543,7 @@ impl Ctx {
             };
             self.cfg.fans.insert(fan_idx, mode);
             let s_name = crate::sensors::name(&chosen_key).unwrap_or_else(|| chosen_key.clone());
-            summary_parts.push(format!("Fan {} ({} {:.0}°C -> {:.0}°C)", fan_idx + 1, s_name, low, high));
+            summary_parts.push(format!("Fan {} ({} {:.0}�C -> {:.0}�C)", fan_idx + 1, s_name, low, high));
         }
 
         // 3. Set profile to Custom & Predictive Cooling to Balanced
@@ -448,10 +606,14 @@ impl Ctx {
     fn read_f64_cached(&mut self, k: &Key) -> Option<f64> {
         match self.smc.read_f64(k) {
             Some(v) => {
+                self.smc_read_successes += 1;
                 self.cache.insert(*k, CachedReading { value: v, stale_count: 0 });
                 Some(v)
             }
             None => {
+                // Count the raw failures: the cache below hides up to three
+                // of them, but the watchdog has to see the real number.
+                self.smc_read_failures += 1;
                 if let Some(entry) = self.cache.get_mut(k) {
                     if entry.stale_count < 3 {
                         entry.stale_count += 1;
@@ -466,17 +628,44 @@ impl Ctx {
         }
     }
 
+    /// Rebuild the SMC connection and apply the fan modes again.
+    ///
+    /// Used after a suspend/resume cycle and when the SMC stopped answering:
+    /// the caches are dropped and every fan gets its current mode written to
+    /// the SMC once more (manual target or automatic control).
+    fn force_reinit(&mut self) {
+        if let Err(e) = self.smc.reinit(!self.no_mmio) {
+            crate::debug_log(&format!("SMC watchdog: reinit failed: {e:#}"));
+        }
+        self.cache.clear();
+        self.smoothed_targets.clear();
+        self.peak_temps.clear();
+        self.smc_read_failures = 0;
+        self.smc_read_successes = 0;
+        self.reapply_fans();
+    }
+
+    /// Write the current fan modes to the SMC again.
+    fn reapply_fans(&mut self) {
+        for fi in 0..self.fans.len() {
+            let (i, method, applied) = (
+                self.fans[fi].index,
+                self.fans[fi].method,
+                self.fans[fi].applied,
+            );
+            // Some(rpm) re-enters forced mode with the current target,
+            // None hands the fan back to the automatic SMC control.
+            let _ = self.write_target(i, method, applied);
+        }
+    }
+
     fn tick(&mut self, hidden: bool) -> Snapshot {
         let now = Instant::now();
-        let elapsed = self.last_tick.elapsed();
+        // The watchdog in `run()` compares this timestamp with the next tick.
         self.last_tick = now;
-        // Wakeup / sleep detection: normal interval is 1-2s. If > 6s elapsed, system was suspended
-        if elapsed > Duration::from_secs(6) {
-            let _ = self.smc.reinit(!self.no_mmio);
-            self.cache.clear();
-            self.smoothed_targets.clear();
-            self.peak_temps.clear();
-        }
+        // The read counters describe the current tick only.
+        self.smc_read_failures = 0;
+        self.smc_read_successes = 0;
 
         // 1. In the very beginning of the sensor update cycle (before fan control commands):
         // Read CPU PECI (TCXC, fallback to TC1C or TC0P) and immediately write to Local\WMF_CpuTemp (4-byte float)
@@ -488,6 +677,17 @@ impl Ctx {
 
         let mut needed_keys: Vec<Key> = Vec::new();
         if hidden {
+            // Poll every plausible hot-point key even in tray/background mode. MAX
+            // must be based on a fresh SMC transaction, never an old cache entry.
+            for (k, kind, _) in &self.sensor_keys {
+                if *kind == Kind::Temperature {
+                    let ks = key_str(k);
+                    if ks.starts_with("TC") || ks.starts_with("TG")
+                        || matches!(ks.as_str(), "TPCD" | "TN0P" | "TW0P" | "TM0P") {
+                        needed_keys.push(*k);
+                    }
+                }
+            }
             // Essential keys for tray icon & CPU temp
             needed_keys.push(key("TC0P"));
             needed_keys.push(key("TCXC"));
@@ -511,7 +711,8 @@ impl Ctx {
             }
         }
 
-        let mut sensors = Vec::with_capacity(self.sensor_keys.len());
+        let mut sensors = Vec::with_capacity(self.sensor_keys.len() + 1);
+        let mut fresh_hot_sensors = Vec::new();
         let sensor_keys = self.sensor_keys.clone();
         for (k, kind, name) in &sensor_keys {
             if hidden && !needed_keys.contains(k) {
@@ -522,9 +723,23 @@ impl Ctx {
                 continue;
             }
             if let Some(v) = self.read_f64_cached(k) {
-                sensors.push(Sensor { key: key_str(k), name: name.clone(), kind: *kind, value: v });
+                let sensor = Sensor { key: key_str(k), name: name.clone(), kind: *kind, value: v };
+                if self.cache.get(k).is_some_and(|entry| entry.stale_count == 0) {
+                    fresh_hot_sensors.push(sensor.clone());
+                }
+                sensors.push(sensor);
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Virtual sensor: Highest Temp Overall (maximum of hot CPU/GPU sensors)
+        if let Some((val, key, name)) = highest_hot_sensor(&fresh_hot_sensors) {
+            sensors.push(Sensor {
+                key: VIRTUAL_HIGHEST_KEY.to_string(),
+                name: format!("Highest Temp Overall ({key}: {name})"),
+                kind: Kind::Temperature,
+                value: val,
+            });
         }
 
         // 2. Predictive Thermal Engine update:
@@ -545,7 +760,7 @@ impl Ctx {
             self.cfg.save();
         }
 
-        // Overheat guard (hysteresis 90 °C on / 85 °C off)
+        // Overheat guard (hysteresis 90 �C on / 85 �C off)
         let hot = Self::hottest(&sensors).max(cpu_temp);
         if hot >= OVERHEAT_ON {
             self.overheat = true;
@@ -553,10 +768,44 @@ impl Ctx {
             self.overheat = false;
         }
 
+        // The separate CPU worker applies both policies without blocking fan control.
+        let settings = CpuClockSettings {
+            thermal_enabled: self.cfg.cpu_thermal_scaling_enabled,
+            start_c: self.cfg.cpu_thermal_scaling_start,
+            max_c: self.cfg.cpu_thermal_scaling_max,
+            min_mhz: self.cfg.cpu_thermal_scaling_min_mhz,
+            app_profiles: self.cfg.cpu_app_profiles.clone(),
+        };
+        // In demo mode the simulated SMC must never touch the real power plan.
+        let cpu_wanted = self.allow_cpu_clock
+            && (settings.thermal_enabled || settings.app_profiles.values().any(|&v| v != 0));
+        let cpu_result = if cpu_wanted {
+            self.cpu_clock_requested = true;
+            self.cpu_clock_started = true;
+            update_cpu_clock(highest_hot_sensor(&fresh_hot_sensors).map(|x| x.0), settings)
+        } else if self.cpu_clock_requested {
+            // The feature was switched off: release a limit that is still applied.
+            self.cpu_clock_requested = false;
+            update_cpu_clock(None, settings)
+        } else if self.allow_cpu_clock && !self.cpu_clock_started {
+            // First start: let the power worker clean up a limit that a previous
+            // (killed) run may have left behind.
+            self.cpu_clock_started = true;
+            update_cpu_clock(None, settings)
+        } else {
+            Ok(())
+        };
+        let status = crate::cpupower::get_cpu_clock_control();
+        let status = status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.cpu_clock_active = status.enabled;
+        self.last_cpu_limit = status.last_cpu_limit;
+
         let mut fans = Vec::new();
         let mut errors = Vec::new();
+        if let Err(e) = cpu_result { errors.push(format!("CPU clock control: {e:#}")); }
+        if let Some(e) = status.error { errors.push(format!("CPU clock control: {e}")); }
         if self.overheat {
-            errors.push(format!("Overheat guard active ({hot:.0} °C): fans at maximum"));
+            errors.push(format!("Overheat guard active ({hot:.0} �C): fans at maximum"));
         }
 
         let active_profile = self.cfg.profile;
@@ -579,7 +828,8 @@ impl Ctx {
                 let f = &self.fans[fi];
                 (f.index, f.default_min, f.max, f.applied, f.method)
             };
-            let actual = self.read_f64_cached(&fkey(idx, "Ac")).unwrap_or(0.0);
+            let actual_read = self.read_f64_cached(&fkey(idx, "Ac"));
+            let actual = actual_read.unwrap_or(0.0);
             std::thread::sleep(Duration::from_millis(2));
             let min = self.read_f64_cached(&fkey(idx, "Mn")).unwrap_or(default_min);
             std::thread::sleep(Duration::from_millis(2));
@@ -607,6 +857,14 @@ impl Ctx {
                 },
                 predictive_boost,
             });
+        }
+
+        // The SMC stopped answering: not a single read succeeded in this tick
+        // and several reads failed -> rebuild the connection and apply the
+        // fan modes again.
+        if self.smc_read_successes == 0 && self.smc_read_failures >= SMC_ERROR_LIMIT {
+            crate::debug_log("SMC watchdog: no readable SMC data, reinitialising the SMC");
+            self.force_reinit();
         }
 
         // Update full status in Windows Named Shared Memory Local\WMF_CpuTemp
@@ -657,20 +915,26 @@ impl Ctx {
             }
             FanMode::Sensor { key, low, high } => {
                 // Fail safe: if the sensor disappears, run at full speed.
-                let Some(t) = sensors.iter().find(|s| &s.key == key).map(|s| s.value) else {
+                // Virtual sensor: __HIGHEST_TEMP__ -> use highest hot sensor
+                let t = if key == VIRTUAL_HIGHEST_KEY {
+                    highest_hot_sensor(sensors).map(|(v, _, _)| v)
+                } else {
+                    sensors.iter().find(|s| &s.key == key).map(|s| s.value)
+                };
+                let Some(t) = t else {
                     return Some(max);
                 };
 
                 // Adaptive Predictive Cooling: feedforward ahead of silicon temperature rise
                 let effective_input_t = if self.predictive_engine.is_enabled()
-                    && (key.starts_with("TC") || key.starts_with("TG"))
+                    && (key.starts_with("TC") || key.starts_with("TG") || key == VIRTUAL_HIGHEST_KEY)
                 {
                     t + self.predictive_state.boost_c
                 } else {
                     t
                 };
 
-                // Hysteresis: only lower the tracked temperature after a 2.5 °C cooldown
+                // Hysteresis: only lower the tracked temperature after a 2.5 �C cooldown
                 let peak = self.peak_temps.entry(idx).or_insert(effective_input_t);
                 if effective_input_t > *peak {
                     *peak = effective_input_t;
@@ -680,7 +944,7 @@ impl Ctx {
                 let effective_t = (*peak).max(effective_input_t);
                 let span = (high - low).max(1.0);
                 let r = ((effective_t - low) / span).clamp(0.0, 1.0);
-                // Acoustic power curve ratio.powf(1.4) keeps fans quiet (2000-3400 RPM) at 60-75°C
+                // Acoustic power curve ratio.powf(1.4) keeps fans quiet (2000-3400 RPM) at 60-75�C
                 let ratio = r.powf(1.4);
                 let raw_target = default_min + (max - default_min) * ratio;
                 let target_clamped = raw_target.clamp(default_min, max);
@@ -756,6 +1020,8 @@ impl Ctx {
         if self.smc.key_info(&key("FS! ")).is_some() {
             let _ = self.write_with_retry(&key("FS! "), 0.0);
         }
+        // Restore CPU clock control to original settings
+        let _ = crate::cpupower::restore_cpu_clock_control();
         self.cfg.saved_min.clear();
         self.cfg.save();
     }
@@ -783,7 +1049,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         unsafe { std::env::set_var("APPDATA", &dir) };
 
-        let w = Worker::spawn(|| Ok(Smc::simulated()), || {}, Arc::new(AtomicBool::new(false)), false);
+        // The simulated SMC never touches the real power plan.
+        let w = Worker::spawn(|| Ok(Smc::simulated()), || {}, Arc::new(AtomicBool::new(false)), false, false);
         let s = wait_for(&w, |s| s.fans.len() == 2);
         assert_eq!(s.fans[0].min, 1800.0);
         assert!(s.sensors.iter().any(|x| x.key == "TC0P"));
@@ -823,5 +1090,65 @@ mod tests {
         // shutdown restores everything and clears the crash-recovery record
         w.shutdown();
         assert!(Config::load().saved_min.is_empty());
+    }
+
+    #[test]
+    fn watchdog_detects_long_gaps() {
+        let now = Instant::now();
+        // A normal poll interval (1-2 s) must not trigger the watchdog.
+        assert!(!watchdog_expired(now - Duration::from_millis(1500), now));
+        // A suspend/resume (gap > 10 s) has to trigger it.
+        assert!(watchdog_expired(now - Duration::from_secs(11), now));
+        assert!(watchdog_expired(now - Duration::from_secs(120), now));
+    }
+
+    #[test]
+    fn panicking_tick_restarts_the_worker() {
+        let dir = std::env::temp_dir().join("wmf-control-test-watchdog");
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("APPDATA", &dir) };
+
+        let mut cx = build_ctx(&|| Ok(Smc::simulated()), false, false).expect("ctx");
+        assert_eq!(cx.fans.len(), 2);
+
+        // A panic inside the tick must be caught, the context must be rebuilt
+        // and the worker has to continue working afterwards.
+        let outcome = guarded_tick(
+            &mut cx,
+            |_| panic!("simulated panic inside the tick"),
+            &|| Ok(Smc::simulated()),
+            false,
+            false,
+        );
+        assert!(matches!(outcome, TickOutcome::Restarted), "unexpected outcome");
+        assert_eq!(cx.fans.len(), 2, "the SMC has to be rediscovered");
+        assert!(!cx.smc.transport_name().is_empty());
+
+        // The rebuilt context still ticks normally.
+        let outcome = guarded_tick(&mut cx, |cx| cx.tick(true), &|| Ok(Smc::simulated()), false, false);
+        match outcome {
+            TickOutcome::Snapshot(s) => {
+                assert_eq!(s.fans.len(), 2);
+                assert!(s.error.is_none(), "{:?}", s.error);
+            }
+            _ => panic!("the tick after the restart has to work"),
+        }
+    }
+
+    #[test]
+    fn failed_smc_reopen_is_reported() {
+        let dir = std::env::temp_dir().join("wmf-control-test-watchdog-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("APPDATA", &dir) };
+
+        let mut cx = build_ctx(&|| Ok(Smc::simulated()), false, false).expect("ctx");
+        let outcome = guarded_tick(
+            &mut cx,
+            |_| panic!("simulated panic"),
+            &|| Err(anyhow::anyhow!("SMC unavailable")),
+            false,
+            false,
+        );
+        assert!(matches!(outcome, TickOutcome::Failed(_)), "unexpected outcome");
     }
 }
